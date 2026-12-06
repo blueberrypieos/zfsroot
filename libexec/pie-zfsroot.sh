@@ -121,6 +121,17 @@ zfs_config() {
 	done
 }
 
+db_link() {
+	l=$1/private/var/lib/dpkg t=../../../usr/lib/blueberry-pie-os/dpkg
+	[ -L "$l" ] && [ "$(readlink "$l")" = "$t" ] && return 0
+	if [ -L "$l" ]; then
+		rm "$l" || return 1
+	elif [ -d "$l" ]; then
+		rmdir "$l" 2>/dev/null || return 1
+	fi
+	[ ! -e "$l" ] && mkdir -p "$1/private/var/lib" && ln -s "$t" "$l"
+}
+
 bootid() {
 	sysctl -n kern.bootsessionuuid 2>/dev/null
 }

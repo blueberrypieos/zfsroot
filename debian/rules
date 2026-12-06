@@ -38,5 +38,6 @@ check:
 	/usr/bin/cc -std=c11 -O2 -Wall -Wextra -Werror '-DPIE_DATA_COMPAT="$(OBJ)/compat-recorder"' libexec/pie-data-directories.c -o $(OBJ)/dispatch-directories
 	sh tests/id-dispatch.sh $(OBJ)/dispatch-directories $(OBJ)/compat-recorder
 	sh tests/hfs-root.sh .
+	sh tests/dpkg-link.sh .
 
 .PHONY: install check

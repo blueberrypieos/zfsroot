@@ -23,6 +23,8 @@ path-exclude=/Users/*
 path-exclude=/Volumes/*
 path-exclude=/cores/*
 path-exclude=/usr/local/*
+path-include=/private/var/lib/dpkg
+path-include=/private/var/lib/dpkg/*
 post-invoke=test ! -x /usr/libexec/pie-data-setup || /usr/libexec/pie-data-setup
 END
 		put "${DPKG_ROOT:-}/etc/apt/apt.conf.d/40pie-zfs" <<'END'

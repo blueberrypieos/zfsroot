@@ -12,7 +12,8 @@
 # kernel set. pre refuses unless the root is the pool's bootfs. It marks
 # the boot partition and the root's kernel set as being changed, and post
 # updates the boot partition from the root. On a sealed root, dpkg
-# installs into the stage on /System/Volumes/Update, pre marks the stage's
+# installs into the stage on /System/Volumes/Update, pre links the stage's
+# /private/var/lib/dpkg to its package database and marks the stage's
 # kernel set as being changed, and post commits it.
 #
 # commit makes the stage the root for the next soft reboot. If its kernel
@@ -21,7 +22,8 @@
 # post does not commit a stage in which dpkg left packages unfinished, and
 # pre refuses while the stage holds a new kernel or boot files.
 #
-# run runs COMMAND with the stage as its root directory, then commits it:
+# run links the stage's /private/var/lib/dpkg as pre does, runs COMMAND
+# with the stage as its root directory, then commits it:
 # pie-stage run vi /etc/hostname.
 
 . /usr/libexec/pie-zfsroot.sh
@@ -84,6 +86,7 @@ pre)
 		fi
 		[ "$(prop readonly "$stage")" != on ] ||
 			die "the stage $stage is read-only; pie-stage commit finishes it, or pie-boot set $root drops it"
+		db_link "$UPDATE" || die "cannot link the stage's /private/var/lib/dpkg to its package database"
 		dirty
 	else
 		next=$(pprop pie:next "$pool")
@@ -124,6 +127,7 @@ run)
 	shift
 	[ $# -gt 0 ] || die "usage: pie-stage run COMMAND [ARGUMENT ...]"
 	stage_mounted || die "there is no stage on $UPDATE"
+	db_link "$UPDATE" || die "cannot link the stage's /private/var/lib/dpkg to its package database"
 	dirty
 	mount -t devfs devfs "$UPDATE/dev" || die "cannot mount devfs on $UPDATE/dev"
 	chroot "$UPDATE" "$@"
