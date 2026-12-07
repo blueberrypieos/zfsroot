@@ -179,14 +179,14 @@ mount_data() {
 make_root() {
 	zfs clone -o mountpoint=legacy -o canmount=noauto -o readonly=off \
 		-o pie:sealed="$3" -o pie:parent="${1%@*}" "$1" "$2" || return 1
-	t=$(mktemp -d /private/var/tmp/pie-root.XXXXXX) || { zfs destroy "$2"; return 1; }
-	if mount_at "$2" "$t" ro; then
-		ks=$(kernelset "$t")
-		umount "$t"
+	root_tmp=$(mktemp -d /private/var/tmp/pie-root.XXXXXX) || { zfs destroy "$2"; return 1; }
+	if mount_at "$2" "$root_tmp" ro; then
+		ks=$(kernelset "$root_tmp")
+		umount "$root_tmp"
 	else
 		ks=
 	fi
-	rmdir "$t"
+	rmdir "$root_tmp" && root_tmp=
 	if [ -z "$ks" ] || ! zfs set pie:kernelset="$ks" "$2"; then
 		zfs destroy "$2"
 		return 1

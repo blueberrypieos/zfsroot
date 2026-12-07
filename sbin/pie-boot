@@ -41,6 +41,19 @@ case ${1:-status} in
 set|rollback|gc) need_root; exclusive "$0" "$@" ;;
 esac
 
+tmp= root_tmp=
+cleanup() {
+	trap '' HUP INT TERM PIPE
+	trap - EXIT
+	for d in "${tmp:-}" "${root_tmp:-}"; do
+		[ -n "$d" ] || continue
+		umount "$d" 2>/dev/null || umount -f "$d" 2>/dev/null
+		rmdir "$d" 2>/dev/null
+	done
+}
+trap cleanup EXIT
+trap "trap '' HUP INT TERM PIPE; exit 1" HUP INT TERM PIPE
+
 name() {
 	case $1 in
 	*/*) echo "$1" ;;
@@ -91,7 +104,7 @@ set_root() {
 		tmp=$(mktemp -d /private/var/tmp/pie-boot.XXXXXX) || die "cannot make a temporary directory"
 		mount_at "$r" "$tmp" ro || { rmdir "$tmp"; die "cannot mount $r"; }
 		ks=$(kernelset "$tmp")
-		umount "$tmp" && rmdir "$tmp"
+		umount "$tmp" && rmdir "$tmp" && tmp= || die "cannot unmount or remove $tmp"
 		valid "$ks" && record "$r" "$ks" || die "cannot record $r's kernel set"
 	fi
 	if [ "$ks" = "$(coldkernel "$pool")" ]; then
@@ -105,7 +118,7 @@ set_root() {
 	fi &&
 		boot_from "$pool" "$tmp" "$ks"
 	rc=$?
-	umount "$tmp" && rmdir "$tmp"
+	umount "$tmp" && rmdir "$tmp" && tmp=
 	[ $rc = 0 ] || die "cannot update the boot partition from $r"
 	if sealed "$r"; then
 		zfs set readonly=on "$r" || die "cannot set $r's readonly property"
@@ -180,7 +193,10 @@ rollback)
 	esac
 	if set_root "$r"; then
 		echo "${0##*/}: rolling back to $r"
-		[ -n "$now" ] && exec /usr/sbin/softreboot -r "$r"
+		if [ -n "$now" ]; then
+			[ -z "$tmp$root_tmp" ] || die "cannot unmount $tmp$root_tmp; softreboot to roll back to $r"
+			exec /usr/sbin/softreboot -r "$r"
+		fi
 	else
 		echo "${0##*/}: $r has another kernel or other boot files; reboot to roll back"
 	fi
