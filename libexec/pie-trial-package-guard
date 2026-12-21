@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+# usage: pie-trial-package-guard
+case ${DPKG_ROOT:-} in
+""|/) ;;
+/*) exit 0 ;;
+*) echo "pie-trial-package-guard: an offline package root must be absolute" >&2; exit 1 ;;
+esac
+self=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+. "$self/pie-zfsroot.sh"
+! trial_boot || die "live package operations are disabled during a protected trial"
+root=$(root_ds)
+[ -n "$root" ] || exit 0
+! trial_pending "${root%%/*}" || die "cancel retained trial routing before live package operations"

@@ -28,6 +28,15 @@
 
 . /usr/libexec/pie-zfsroot.sh
 
+case ${1:-} in
+pre|post)
+	case ${DPKG_ROOT:-} in
+	""|/) ;;
+	/*) exit 0 ;;
+	*) die "an offline package root must be absolute" ;;
+	esac
+	;;
+esac
 need_root
 root=$(root_ds)
 if [ -z "$root" ]; then
@@ -41,6 +50,7 @@ commit|run) exclusive "$0" "$@" ;;
 *) serialize "$0" "$@" ;;
 esac
 pool=${root%%/*}
+! trial_boot && ! trial_pending "$pool" || die "cancel the protected trial and return to recovery before staging packages"
 
 stage_mounted() {
 	mount | awk -v u="$UPDATE" '$2 == "on" && $3 == u { found = 1 } END { exit !found }'

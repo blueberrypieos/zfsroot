@@ -11,9 +11,10 @@
 # running kernel's needs a reboot instead. The kernel set covers the
 # kernel, its extensions and the boot files. softreboot refuses while an
 # update of the boot partition has not finished, and for a root whose
-# changes are not committed. A new root that fails to boot to the end of
-# /etc/rc gives way to the pool's bootfs again. A data set that cannot be
-# mounted gives way to the one that ran before.
+# changes are not committed. It refuses to switch roots while a protected
+# trial is armed or its routing is kept. A new root that fails to boot to
+# the end of /etc/rc gives way to the pool's bootfs again. A data set that
+# cannot be mounted gives way to the one that ran before.
 
 . /usr/libexec/pie-zfsroot.sh
 
@@ -45,6 +46,9 @@ case $target in
 "$pool"/root/*) exists "$target" || die "no root $target" ;;
 *) die "$target is not a root of $pool" ;;
 esac
+if [ "$target" != "$root" ] && { trial_boot || trial_pending "$pool"; }; then
+	die "a protected trial is armed or kept; pie-boot cancel it before switching roots"
+fi
 [ "$target" != "$(pprop pie:stage "$pool")" ] || [ "$(prop pie:dirty "$target")" != on ] ||
 	die "$target holds changes not committed; pie-stage commit first"
 cold=$(coldkernel "$pool")

@@ -20,13 +20,15 @@
 # becomes pie:data again. It exits nonzero if no data set can
 # be mounted, or if the data set cannot be set up. After a soft reboot
 # onto another root, STATUS 0 makes that root the pool's bootfs, with its
-# kernel on the boot partition; any other status goes back to the bootfs
-# with softreboot, or with a reboot if softreboot cannot run. At a reboot,
+# kernel on the boot partition, unless a protected trial is armed or kept;
+# any other status goes back to the bootfs with softreboot, or with a
+# reboot if softreboot cannot run. At a reboot,
 # if the boot partition may not hold the root's boot files, it updates the
 # boot partition from the root once /etc/rc exits. It does not if the root
 # is no longer the bootfs then. softreboot refuses until the next reboot.
 # While apt or dpkg runs, the update is left to apt's post or the next
-# reboot.
+# reboot. A protected trial records the result of /etc/rc. If the kernel
+# denied the trial root or /etc/rc fails, it reboots into recovery.
 
 . /usr/libexec/pie-zfsroot.sh
 
@@ -120,9 +122,51 @@ ensure_stage() {
 	mount_at "$stage" "$UPDATE"
 }
 
+trial_result() {
+	for attempt in 1 2 3; do
+		zpool set pie:trialresult="$1" "$pool" && return 0
+	done
+	echo "${0##*/}: cannot record pie:trialresult=$1 on $pool" >&2
+	return 1
+}
+
+trial_lock() {
+	[ -z "${PIE_ZFSROOT_LOCKED:-}" ] || return 0
+	if [ -d "${LOCK%/*}" ]; then
+		started=$(serialize sh -c 'echo locked; exec "$@" >&3 3>&-' sh "$0" "$@")
+		status=$?
+		if [ "$started" = locked ]; then
+			exit "$status"
+		fi
+	fi
+	echo "${0##*/}: controller lock $LOCK unavailable, continuing without it" >&2
+}
+
+trial_running() {
+	zpool set pie:trialstate=running "$pool" && zpool set pie:trialboot="$(bootid)" "$pool"
+}
+
+check_trial() {
+	trial_lock "$@" 3>&1
+	if ! trialroot=$(pprop pie:trialroot "$pool"); then
+		echo "${0##*/}: cannot read pie:trialroot on $pool" >&2
+		trialroot=
+	elif [ -z "$trialroot" ]; then
+		[ "$1" = rc ] || echo "${0##*/}: ignoring trial arguments with no recorded trial" >&2
+	elif [ "$trialroot" != "$root" ]; then
+		echo "${0##*/}: protected root does not match the recorded trial; rebooting into recovery" >&2
+		trial_result denied
+		exec reboot
+	fi
+}
+
 case ${1:-} in
 boot|softboot)
-	first_boot
+	if trial_boot; then
+		check_trial "$@"
+	else
+		first_boot
+	fi
 	data=$(pprop pie:data "$pool")
 	[ -n "$data" ] || data=$pool/data/default
 	if ! mount_data "$data" ""; then
@@ -147,13 +191,22 @@ boot|softboot)
 		zfs_config "" || echo "${0##*/}: cannot write $root's dpkg and apt settings for a ZFS root" >&2
 	fi
 	/usr/libexec/pie-data-setup || exit 1
-	if sealed "$root"; then
+	if ! trial_boot && sealed "$root"; then
 		if ensure_stage; then
 			zfs_config "$UPDATE" ||
 				echo "${0##*/}: cannot write the stage's dpkg and apt settings for a ZFS root" >&2
 			db_link "$UPDATE" ||
 				echo "${0##*/}: cannot link the stage's /private/var/lib/dpkg to its package database" >&2
 		fi
+	fi
+	if trial_boot; then
+		[ -n "$trialroot" ] || exit 0
+		trial_running || exit 1
+		exit 0
+	fi
+	if trial_pending "$pool"; then zpool set pie:trialstate=recovered "$pool" || exit 1; fi
+	if [ "$1" = boot ] && [ "$(pprop pie:next "$pool")" = "$root" ] && [ "$(pprop bootfs "$pool")" = "$root" ]; then
+		zpool set pie:next= "$pool"
 	fi
 	if [ "$1" = boot ]; then
 		ks=$(rootset "$root")
@@ -180,6 +233,19 @@ boot|softboot)
 	fi
 	;;
 rc)
+	if trial_boot; then
+		check_trial "$@"
+		[ -n "$trialroot" ] || exit 0
+		if [ "${2:-}" != 0 ]; then
+			trial_result failed
+			exec reboot
+		fi
+		if [ "$(pprop pie:trialstate "$pool")" != running ] || [ -z "$(pprop pie:trialboot "$pool")" ]; then
+			trial_running || exit 1
+		fi
+		trial_result passed
+		exit $?
+	fi
 	if [ "${3:-}" = boot ]; then
 		bt=$(bootid)
 		[ -z "$bt" ] || [ "$(pprop pie:coldboot "$pool")" != "$bt" ] || exit 0
@@ -197,6 +263,10 @@ rc)
 	bootfs=$(pprop bootfs "$pool")
 	[ "$root" != "$bootfs" ] || exit 0
 	if [ "${2:-}" = 0 ]; then
+		if trial_pending "$pool"; then
+			echo "${0##*/}: a protected trial is armed or kept; $bootfs stays the bootfs" >&2
+			exit 1
+		fi
 		ks=$(rootset "$root")
 		if ! valid "$ks"; then
 			echo "${0##*/}: $root's kernel set is not recorded; a reboot starts $bootfs" >&2

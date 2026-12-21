@@ -5,6 +5,9 @@
 # usage: pie-boot [status]
 #        pie-boot list
 #        pie-boot set ROOT
+#        pie-boot try ROOT [SECONDS]
+#        pie-boot cancel
+#        pie-boot accept-recovery
 #        pie-boot rollback [-n] [ROOT|SNAPSHOT]
 #        pie-boot gc [-k COUNT]
 #
@@ -12,6 +15,12 @@
 # a reboot starts), the next root for softreboot and the stage.
 #
 # list shows the roots and their snapshots.
+#
+# accept-recovery records the running bootfs as the recovery root of
+# protected trials. Run it after a cold boot of that root, once the loader
+# on the card has been read back and checked. It records the root's kernel
+# set, this boot and the hashes of the loader, the loader updater and the
+# boot script.
 #
 # set makes ROOT the root of the next soft reboot or, if its kernel set
 # differs from the running kernel's, of the next reboot: it updates the
@@ -38,7 +47,7 @@ root=$(root_ds)
 [ -n "$root" ] || die "the root is not a ZFS dataset"
 pool=${root%%/*}
 case ${1:-status} in
-set|rollback|gc) need_root; exclusive "$0" "$@" ;;
+set|try|cancel|accept-recovery|rollback|gc) need_root; exclusive "$0" "$@" ;;
 esac
 
 tmp= root_tmp=
@@ -75,6 +84,7 @@ is_root() {
 
 set_root() {
 	r=$1
+	! trial_boot && ! trial_pending "$pool" || die "cancel the protected trial and return to recovery before changing persistent boot state"
 	ks=$(rootset "$r")
 	if [ "$r" = "$root" ]; then
 		if ! sealed "$r" || ! valid "$ks"; then
@@ -136,6 +146,7 @@ status)
 	show bootfs "$(pprop bootfs "$pool")"
 	show next "$(pprop pie:next "$pool")"
 	show stage "$(pprop pie:stage "$pool")"
+	/usr/libexec/pie-trial status || echo "trial status unavailable" >&2
 	if [ "$(rootset "$root")" != "$(coldkernel "$pool")" ]; then
 		echo "the root has another kernel or other boot files than the running ones; reboot to use it"
 	fi
@@ -152,6 +163,21 @@ list)
 		printf '%s  sealed=%s  from=%s  %s%s\n' "$ds" "$s" "$origin" "$created" "$mark"
 		zfs list -H -o name -s creation -t snapshot -d 1 "$ds" | sed 's/^/    /'
 	done
+	;;
+try)
+	[ $# = 2 ] || [ $# = 3 ] || die "usage: pie-boot try ROOT [SECONDS]"
+	r=$(name "$2")
+	is_root "$r" || die "$r is not a root of $pool"
+	if [ $# = 3 ]; then exec /usr/libexec/pie-trial try "$r" "$3"; fi
+	exec /usr/libexec/pie-trial try "$r"
+	;;
+cancel)
+	[ $# = 1 ] || die "usage: pie-boot cancel"
+	exec /usr/libexec/pie-trial cancel
+	;;
+accept-recovery)
+	[ $# = 1 ] || die "usage: pie-boot accept-recovery"
+	exec /usr/libexec/pie-trial accept
 	;;
 set)
 	[ $# = 2 ] || die "usage: pie-boot set ROOT"
@@ -213,7 +239,7 @@ gc)
 			[ -n "$(prop clones "$s" | tr -d -)" ] || zfs destroy "$s"
 		done
 	fi
-	held="$root $(pprop bootfs "$pool") $(pprop pie:next "$pool") $(pprop pie:stage "$pool")"
+	held="$root $(pprop bootfs "$pool") $(pprop pie:next "$pool") $(pprop pie:stage "$pool") $(pprop pie:trialroot "$pool") $(pprop pie:trialrecovery "$pool")"
 	zfs list -H -o name -s creation -d 1 -t filesystem "$pool/root" | while read -r ds; do
 		[ "$ds" = "$pool/root" ] && continue
 		case " $held " in *" $ds "*) continue ;; esac
@@ -232,7 +258,7 @@ gc)
 	done
 	;;
 *)
-	sed -n 's/^# usage: /usage: /p; s/^#        /       /p' "$0" | head -n 5 >&2
+	sed -n 's/^# usage: /usage: /p; s/^#        /       /p' "$0" | head -n 9 >&2
 	exit 2
 	;;
 esac

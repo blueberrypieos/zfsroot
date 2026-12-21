@@ -50,7 +50,7 @@ prop() {
 }
 
 pprop() {
-	v=$(zpool get -H -o value "$1" "$2" 2>/dev/null)
+	v=$(zpool get -H -o value "$1" "$2" 2>/dev/null) || return 1
 	[ "$v" = - ] && v=
 	echo "$v"
 }
@@ -101,10 +101,12 @@ kernelset() {
 	(
 		cd "$1" && [ -d usr/lib/blueberry-pie-os/boot ] && [ -d System/Library/Extensions ] || exit 1
 		dirs="usr/lib/blueberry-pie-os/boot System/Library/Extensions"
+		[ -d Library/Extensions ] && dirs="$dirs Library/Extensions"
 		[ -d usr/lib/blueberry-pie-os/kexts.early ] && dirs="$dirs usr/lib/blueberry-pie-os/kexts.early"
 		files=$(find $dirs -type f) || exit 1
 		[ -n "$files" ] || exit 1
-		sums=$(echo "$files" | LC_ALL=C sort | xargs sha256sum) || exit 1
+		sums=$(find $dirs -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) || exit 1
+		[ -n "$sums" ] || exit 1
 		h=$(echo "$sums" | sha256sum) || exit 1
 		h=${h%% *}
 		[ ${#h} = 64 ] || exit 1
@@ -147,7 +149,16 @@ coldkernel() {
 	! valid "$k" || echo "$k"
 }
 
+trial_boot() {
+	sysctl -n kern.bootargs 2>/dev/null | awk '{ for (i=1;i<=NF;i++) if ($i == "pie_trial=1") found=1 } END { exit !found }'
+}
+
+trial_pending() {
+	[ -n "$(pprop pie:trialroot "$1")" ] || [ -n "$(pprop pie:trialrecoverysnapshot "$1")" ]
+}
+
 boot_from() {
+	! trial_boot || { echo "${0##*/}: protected trials do not update persistent boot files" >&2; return 1; }
 	zpool set pie:bootkernel=pending "$1" &&
 		/usr/libexec/blueberry-pie-os-update-boot --from "$2/usr/lib/blueberry-pie-os/boot" &&
 		zpool set pie:bootkernel="$3" "$1"

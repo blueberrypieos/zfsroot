@@ -1,0 +1,358 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+# usage: pie-trial try ROOT [SECONDS] | cancel | status | accept
+self=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+if [ ! -f "$self/pie-zfsroot.sh" ] || [ -L "$self/pie-zfsroot.sh" ]; then
+	echo "${0##*/}: the matching controller library is unavailable" >&2
+	exit 1
+fi
+. "$self/pie-zfsroot.sh"
+LC_ALL=C
+export LC_ALL
+root=$(root_ds)
+[ -n "$root" ] || die "the root is not a ZFS dataset"
+pool=${root%%/*}
+case ${1:-} in
+try|cancel|accept) need_root; exclusive "$0" "$@" ;;
+status) ;;
+*) die "usage: pie-trial try ROOT [SECONDS] | cancel | status | accept" ;;
+esac
+
+accepted_files='loader:/usr/lib/u-boot/anbernic-rgxx3-rk3566/u-boot-rockchip.bin updater:/usr/sbin/pie-update-loader bootscr:/usr/lib/blueberry-pie-os/boot/boot.scr'
+
+valid_root() {
+	[ ${#1} -le 255 ] || return 1
+	case $1 in
+	*[!A-Za-z0-9_.:/-]*|*/root/.*/*|*/root/.|*/root/..) return 1 ;;
+	esac
+	case $1 in
+	"$pool"/root/?*) [ "${1#"$pool"/root/}" = "${1##*/}" ] || return 1 ;;
+	*) return 1 ;;
+	esac
+	[ "$(prop type "$1")" = filesystem ]
+}
+
+cleanup() {
+	rc=$?
+	trap - EXIT
+	trap '' HUP INT TERM PIPE
+	remove_work=1
+	if [ -n "${fat:-}" ]; then
+		if [ -z "${armed:-}" ]; then
+			dd if=/dev/zero of="$fat/pie-trial/armed" bs=512 count=1 2>/dev/null || :
+		fi
+		sync
+		if ! umount "$fat"; then
+			rc=1; remove_work=
+			echo "${0##*/}: the FAT staging mount remains; cleanup is required" >&2
+		fi
+	fi
+	if [ -n "${target_mount:-}" ] && ! umount "$target_mount"; then
+		rc=1; remove_work=
+		echo "${0##*/}: the candidate staging mount remains; cleanup is required" >&2
+	fi
+	if [ -n "${snapshot_created:-}" ] && [ -z "${snapshot_recorded:-}" ]; then
+		zfs release pie-trial "$snapshot" || rc=1
+	fi
+	if [ -n "${work:-}" ] && [ -n "$remove_work" ]; then rm -rf "$work"; fi
+	exit "$rc"
+}
+
+open_fat() {
+	mode=$1
+	work=$(mktemp -d /private/var/tmp/pie-trial.XXXXXX) || die "cannot make trial staging"
+	trap cleanup EXIT
+	trap 'exit 1' HUP INT TERM PIPE
+	mkdir "$work/fat" "$work/target" || die "cannot make trial mount points"
+	dev=$(/usr/libexec/pie-boot-partition) || die "cannot find the boot partition"
+	[ "$(fstyp "$dev" 2>/dev/null)" = msdos ] || die "the boot partition is not FAT"
+	mount_msdos -o "$mode" "$dev" "$work/fat" || die "cannot mount the boot partition"
+	fat=$work/fat
+}
+
+put_field() {
+	printf '%s' "$3" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+}
+
+hash_file() {
+	h=$(sha256sum "$1") || return 1
+	h=${h%% *}
+	valid "$h" || return 1
+	printf '%s\n' "$h"
+}
+
+guard_ready() {
+	guard_path=${1%/}/usr/libexec/pie-trial-package-guard
+	[ -f "$guard_path" ] && [ ! -L "$guard_path" ] && [ -x "$guard_path" ]
+}
+
+manifest() {
+	dir=$1 ds=$2 ks=$3
+	dd if=/dev/zero of="$dir/manifest.bin" bs=1024 count=1 2>/dev/null || return 1
+	put_field "$dir/manifest.bin" 0 PIEMNF1 &&
+	put_field "$dir/manifest.bin" 16 "$ds" &&
+	put_field "$dir/manifest.bin" 272 "$ks" || return 1
+	for pair in 352:pieboot.bin 432:xnu.bundle 512:rockchip/rk3566-anbernic-rg353v.dtb 592:cmdline.txt; do
+		h=$(hash_file "$dir/${pair#*:}") && put_field "$dir/manifest.bin" "${pair%%:*}" "$h" || return 1
+	done
+	if [ -f "$dir/rockchip/rk3566-anbernic-rg353v-panels.dtbo" ]; then
+		h=$(hash_file "$dir/rockchip/rk3566-anbernic-rg353v-panels.dtbo") &&
+		put_field "$dir/manifest.bin" 672 "$h" && put_field "$dir/manifest.bin" 752 1 || return 1
+	else
+		put_field "$dir/manifest.bin" 752 0 || return 1
+	fi
+	put_field "$dir/manifest.bin" 768 "$4"
+}
+
+copy_payload() {
+	source=$1 destination=$2
+	mkdir -p "$destination/rockchip" || return 1
+	for f in pieboot.bin xnu.bundle rockchip/rk3566-anbernic-rg353v.dtb; do
+		[ -f "$source/$f" ] && [ ! -L "$source/$f" ] && cp -S "$source/$f" "$destination/$f" || return 1
+		cmp -s "$source/$f" "$destination/$f" || return 1
+	done
+	f=rockchip/rk3566-anbernic-rg353v-panels.dtbo
+	if [ -f "$source/$f" ]; then
+		[ ! -L "$source/$f" ] && cp -S "$source/$f" "$destination/$f" && cmp -s "$source/$f" "$destination/$f" || return 1
+	fi
+}
+
+verify_payload() {
+	verify_source=$1 verify_destination=$2
+	for verify_name in manifest.bin cmdline.txt pieboot.bin xnu.bundle rockchip/rk3566-anbernic-rg353v.dtb; do
+		cmp -s "$verify_source/$verify_name" "$verify_destination/$verify_name" || return 1
+	done
+	verify_name=rockchip/rk3566-anbernic-rg353v-panels.dtbo
+	if [ -f "$verify_source/$verify_name" ]; then
+		cmp -s "$verify_source/$verify_name" "$verify_destination/$verify_name" || return 1
+	else
+		[ ! -e "$verify_destination/$verify_name" ] || return 1
+	fi
+}
+
+publish_recovery() {
+	if [ -e "$fat/pie-recovery/manifest.bin" ]; then
+		verify_payload "$work/recovery" "$fat/pie-recovery" || die "the active recovery files differ; nothing replaced"
+		return 0
+	fi
+	[ ! -e "$fat/pie-recovery.next" ] || die "cancel the incomplete recovery staging first"
+	cp -S -R "$work/recovery" "$fat/pie-recovery.next" &&
+	verify_payload "$work/recovery" "$fat/pie-recovery.next" || die "cannot verify recovery staging"
+	sync || die "cannot flush recovery staging"
+	mkdir -p "$fat/pie-recovery/rockchip" || die "cannot make the recovery payload directory"
+	for recovery_file in cmdline.txt pieboot.bin xnu.bundle rockchip/rk3566-anbernic-rg353v.dtb; do
+		cp -S "$fat/pie-recovery.next/$recovery_file" "$fat/pie-recovery/$recovery_file" &&
+		cmp -s "$fat/pie-recovery.next/$recovery_file" "$fat/pie-recovery/$recovery_file" || die "cannot publish recovery payloads"
+	done
+	recovery_file=rockchip/rk3566-anbernic-rg353v-panels.dtbo
+	if [ -f "$fat/pie-recovery.next/$recovery_file" ]; then
+		cp -S "$fat/pie-recovery.next/$recovery_file" "$fat/pie-recovery/$recovery_file" &&
+		cmp -s "$fat/pie-recovery.next/$recovery_file" "$fat/pie-recovery/$recovery_file" || die "cannot publish recovery panel data"
+	else
+		rm -f "$fat/pie-recovery/$recovery_file" || die "cannot clear inactive recovery panel data"
+	fi
+	sync || die "cannot flush recovery payloads"
+	cp -S "$fat/pie-recovery.next/manifest.bin" "$fat/pie-recovery/manifest.new" &&
+	cmp -s "$fat/pie-recovery.next/manifest.bin" "$fat/pie-recovery/manifest.new" &&
+	sync && mv -f "$fat/pie-recovery/manifest.new" "$fat/pie-recovery/manifest.bin" &&
+	sync && verify_payload "$work/recovery" "$fat/pie-recovery" || die "cannot publish the recovery manifest"
+	rm -rf "$fat/pie-recovery.next" || die "cannot remove completed recovery staging"
+}
+
+publish_trial() {
+	[ ! -e "$fat/pie-trial.next" ] || die "cancel the incomplete trial staging first"
+	cp -S -R "$work/trial" "$fat/pie-trial.next" &&
+	verify_payload "$work/trial" "$fat/pie-trial.next" || die "cannot verify trial staging"
+	sync || die "cannot flush trial staging"
+	rm -rf "$fat/pie-trial" || die "cannot remove the disarmed trial payloads"
+	mv "$fat/pie-trial.next" "$fat/pie-trial" &&
+	verify_payload "$work/trial" "$fat/pie-trial" || die "cannot publish trial payloads"
+}
+
+case $1 in
+status)
+	armed=keep
+	printf 'trial-root %s\n' "$(pprop pie:trialroot "$pool")"
+	printf 'trial-kernel %s\n' "$(pprop pie:trialkernel "$pool")"
+	printf 'trial-recovery %s\n' "$(pprop pie:trialrecovery "$pool")"
+	printf 'trial-state %s\n' "$(pprop pie:trialstate "$pool")"
+	printf 'trial-result %s\n' "$(pprop pie:trialresult "$pool")"
+	printf 'trial-deadline-seconds %s\n' "$(pprop pie:trialtimeout "$pool")"
+	if trial_boot; then echo 'trial-current yes'; else echo 'trial-current no'; fi
+	if [ "$(id -u)" != 0 ]; then
+		echo 'trial-marker unknown'
+		exit 0
+	fi
+	open_fat rdonly
+	dd if=/dev/zero of="$work/zero" bs=512 count=1 2>/dev/null || die "cannot prepare marker check"
+	if [ ! -e "$fat/pie-trial/armed" ]; then
+		echo 'trial-marker absent'
+	elif cmp -s "$work/zero" "$fat/pie-trial/armed"; then
+		echo 'trial-marker consumed'
+	else
+		echo 'trial-marker present'
+	fi
+	armed=keep
+	;;
+cancel)
+	open_fat rw
+	if [ -d "$fat/pie-trial" ]; then
+		dd if=/dev/zero of="$fat/pie-trial/armed" bs=512 count=1 2>/dev/null || die "cannot cancel the trial marker"
+		dd if=/dev/zero of="$work/zero" bs=512 count=1 2>/dev/null || die "cannot prepare marker verification"
+		sync
+		cmp -s "$work/zero" "$fat/pie-trial/armed" || die "the cancelled marker did not read back"
+	fi
+	if [ -f "$fat/pie-recovery/manifest.bin" ]; then
+		mv -f "$fat/pie-recovery/manifest.bin" "$fat/pie-recovery/manifest.cancelled" || die "cannot cancel the recovery selector"
+	fi
+	rm -rf "$fat/pie-recovery.next" "$fat/pie-trial.next" || die "cannot remove cancelled FAT staging"
+	sync
+	[ ! -e "$fat/pie-recovery/manifest.bin" ] || die "active recovery routing remains"
+	snapshot=$(pprop pie:trialrecoverysnapshot "$pool")
+	if [ -n "$snapshot" ]; then
+		holds=$(zfs holds -H "$snapshot") || die "cannot inspect the recovery snapshot hold"
+		if printf '%s\n' "$holds" | awk '$2 == "pie-trial" { found=1 } END { exit !found }'; then
+			zfs release pie-trial "$snapshot" || die "cannot release the recovery snapshot hold"
+		fi
+	fi
+	trial_snapshots=$(zfs list -H -t snapshot -o name -r "$pool/root") || die "cannot list the root snapshots"
+	for orphan in $trial_snapshots; do
+		case $orphan in "$pool"/root/*@trial-recovery-*) ;; *) continue ;; esac
+		holds=$(zfs holds -H "$orphan") || die "cannot inspect the holds of $orphan"
+		if printf '%s\n' "$holds" | awk '$2 == "pie-trial" { found=1 } END { exit !found }'; then
+			zfs release pie-trial "$orphan" || die "cannot release the orphaned hold on $orphan"
+		fi
+	done
+	for property in trialkernel trialrecovery trialstate trialresult trialtimeout trialboot trialrecoverysnapshot trialroot; do
+		zpool set pie:$property= "$pool" || die "cannot clear trial metadata"
+	done
+	armed=keep
+	echo 'trial cancelled; the next reboot uses the persistent bootfs'
+	;;
+accept)
+	[ $# = 1 ] || die "usage: pie-trial accept"
+	! trial_boot || die "a protected trial cannot accept recovery"
+	! trial_pending "$pool" || die "cancel the recorded trial first"
+	[ "$root" = "$(pprop bootfs "$pool")" ] || die "accept only the running bootfs"
+	[ -z "$(pprop pie:next "$pool")" ] || die "clear the next soft reboot root first"
+	accepted_kernel=$(rootset "$root")
+	valid "$accepted_kernel" || die "the root's kernel set is not recorded"
+	[ "$accepted_kernel" = "$(coldkernel "$pool")" ] &&
+	[ "$accepted_kernel" = "$(pprop pie:bootkernel "$pool")" ] || die "this cold boot did not start the root's kernel set"
+	[ "$(kernelset /)" = "$accepted_kernel" ] || die "the root's kernel set changed"
+	guard_ready / || die "the package guard is not installed"
+	accepted_boot=$(bootid)
+	case $accepted_boot in ????????-????-????-????-????????????) ;; *) die "this boot has no valid identity" ;; esac
+	case $accepted_boot in *[!0-9A-Fa-f-]*) die "this boot has no valid identity" ;; esac
+	set --
+	for accepted_pair in $accepted_files; do
+		accepted_hash=$(hash_file "${accepted_pair#*:}") || die "cannot hash ${accepted_pair#*:}"
+		set -- "$@" "pie:trialaccepted${accepted_pair%%:*}=$accepted_hash"
+		[ "${accepted_pair%%:*}" != bootscr ] || accepted_script=$accepted_hash
+	done
+	open_fat rdonly
+	armed=keep
+	[ "$(cat "$fat/pie-boot-trial.version" 2>/dev/null)" = 1 ] || die "the boot partition does not support protected trials"
+	[ "$(hash_file "$fat/boot.scr")" = "$accepted_script" ] || die "the boot script on the boot partition differs from the installed one"
+	zfs set pie:trialacceptedversion=1 "pie:trialacceptedkernel=$accepted_kernel" "$@" "pie:trialacceptedboot=$accepted_boot" "$root" ||
+		die "cannot record the acceptance"
+	echo "$root is the accepted recovery root for protected trials"
+	;;
+try)
+	[ $# = 2 ] || [ $# = 3 ] || die "usage: pie-trial try ROOT [SECONDS]"
+	trial_seconds=${3-14400}
+	case $trial_seconds in ""|0*|*[!0-9]*|??????*) die "the trial deadline must be canonical decimal seconds from 60 to 86400" ;; esac
+	[ "$trial_seconds" -ge 60 ] && [ "$trial_seconds" -le 86400 ] || die "the trial deadline must be from 60 to 86400 seconds"
+	! trial_boot || die "a protected trial cannot arm another trial"
+	! trial_pending "$pool" || die "cancel the recorded trial first"
+	candidate=$2
+	valid_root "$candidate" || die "$candidate is not a supported root of $pool"
+	recovery=$(pprop bootfs "$pool")
+	[ "$root" = "$recovery" ] && [ "$candidate" != "$recovery" ] || die "start a trial from its running recovery bootfs"
+	[ -z "$(pprop pie:next "$pool")" ] || die "clear the next soft reboot root first"
+	recovery_kernel=$(rootset "$recovery") target_kernel=$(rootset "$candidate")
+	valid "$recovery_kernel" && valid "$target_kernel" || die "both root kernel sets must be recorded"
+	[ "$recovery_kernel" = "$(coldkernel "$pool")" ] &&
+	[ "$recovery_kernel" = "$(pprop pie:bootkernel "$pool")" ] || die "the running recovery kernel is not confirmed"
+	[ "$(kernelset /)" = "$recovery_kernel" ] || die "the recovery kernel set changed"
+	[ "$(prop pie:trialacceptedversion "$recovery")" = 1 ] &&
+	[ "$(prop pie:trialacceptedkernel "$recovery")" = "$recovery_kernel" ] || die "the recovery root has no matching bootstrap acceptance"
+	guard_ready / || die "the recovery package guard is not installed"
+	accepted_boot=$(prop pie:trialacceptedboot "$recovery")
+	case $accepted_boot in ""|-|*[!0-9A-Fa-f-]*) die "the recovery acceptance has no valid cold boot identity" ;; esac
+	case $accepted_boot in ????????-????-????-????-????????????) ;; *) die "the recovery acceptance has no valid cold boot identity" ;; esac
+	accepted_hex=$(printf '%s' "$accepted_boot" | tr -d '-')
+	[ ${#accepted_hex} = 32 ] || die "the recovery acceptance has no valid cold boot identity"
+	for accepted_pair in $accepted_files; do
+		accepted_hash=$(prop "pie:trialaccepted${accepted_pair%%:*}" "$recovery")
+		valid "$accepted_hash" && [ "$(hash_file "${accepted_pair#*:}")" = "$accepted_hash" ] || die "the accepted recovery boot support changed"
+	done
+	accepted_script=$(prop pie:trialacceptedbootscr "$recovery")
+	open_fat rw
+	if [ -d "$fat/pie-trial" ]; then
+		dd if=/dev/zero of="$fat/pie-trial/armed" bs=512 count=1 2>/dev/null && sync || die "cannot disarm earlier trial state"
+	fi
+	[ "$(cat "$fat/pie-boot-trial.version" 2>/dev/null)" = 1 ] || die "the boot partition does not support protected trials"
+	[ "$(hash_file "$fat/boot.scr")" = "$accepted_script" ] || die "the boot script differs from accepted recovery boot support"
+	mount_at "$candidate" "$work/target" ro || die "cannot mount $candidate"
+	target_mount=$work/target
+	guard_ready "$target_mount" || die "the candidate package guard is not installed"
+	[ "$(cat "$target_mount/usr/lib/blueberry-pie-os/boot/pie-root-trial.version" 2>/dev/null)" = 1 ] || die "the candidate kernel does not support protected root selection"
+	[ "$(kernelset "$target_mount")" = "$target_kernel" ] || die "the candidate kernel set changed"
+	[ -f "$fat/cmdline.txt" ] && [ "$(wc -c < "$fat/cmdline.txt")" -lt 1024 ] || die "the boot command line is missing or too long"
+	[ "$(LC_ALL=C tr -d '\011\012\015\040-\176' < "$fat/cmdline.txt" | wc -c)" -eq 0 ] || die "the boot command line is not ASCII text"
+	args=$(awk '
+		{
+			sub(/\r$/, "")
+			if (index($0, "\r")) exit 1
+			continued = $0 ~ /\\$/
+			for (i=1; i<=NF; i++) {
+				arg = $i
+				gsub(/[\\"\047]/, "", arg)
+				if (arg ~ /^(pie_root|pie_trial|pie_watchdog|pie_watchdog_boot|pieboot\.fallback)(=|$)/) exit 3
+			}
+			if (NR == 1) { $1 = $1; print }
+			if (!continued) exit
+		}
+	' "$fat/cmdline.txt") || {
+		case $? in
+		1) die "the boot command line contains an interior carriage return" ;;
+		3) die "remove root, trial and watchdog overrides from the top-level cmdline.txt before arming a trial" ;;
+		*) die "cannot read cmdline.txt" ;;
+		esac
+	}
+	[ -n "$args" ] || args=' '
+	trial_args="$args pie_root=$candidate pie_trial=1 pie_watchdog=1 pie_watchdog_boot=$trial_seconds pieboot.fallback=1"
+	[ ${#trial_args} -le 1023 ] || die "the complete trial command line is too long"
+	mkdir "$work/recovery" "$work/trial" || die "cannot make payload staging"
+	copy_payload /usr/lib/blueberry-pie-os/boot "$work/recovery" &&
+	copy_payload "$target_mount/usr/lib/blueberry-pie-os/boot" "$work/trial" || die "cannot copy boot payloads"
+	printf '%s' "$args" > "$work/recovery/cmdline.txt"
+	printf '%s' "$args" > "$work/trial/cmdline.txt"
+	manifest "$work/recovery" "$recovery" "$recovery_kernel" 14400 && manifest "$work/trial" "$candidate" "$target_kernel" "$trial_seconds" || die "cannot record payload hashes"
+	snapshot=$recovery@$(snapname trial-recovery)-$$
+	zfs snapshot "$snapshot" && zfs hold pie-trial "$snapshot" || die "cannot retain a recovery snapshot"
+	snapshot_created=1
+	zpool set pie:trialrecoverysnapshot="$snapshot" "$pool" || die "cannot record the recovery snapshot"
+	snapshot_recorded=1
+	zpool set pie:trialroot="$candidate" "$pool" && zpool set pie:trialstate=preparing "$pool" || die "cannot record recovery staging"
+	publish_recovery
+	publish_trial
+	[ "$(pprop bootfs "$pool")" = "$recovery" ] && [ "$(rootset "$candidate")" = "$target_kernel" ] || die "a recorded root changed during staging"
+	zpool set pie:trialroot="$candidate" "$pool" &&
+	zpool set pie:trialkernel="$target_kernel" "$pool" &&
+	zpool set pie:trialrecovery="$recovery" "$pool" &&
+	zpool set pie:trialrecoverysnapshot="$snapshot" "$pool" &&
+	zpool set pie:trialtimeout="$trial_seconds" "$pool" &&
+	zpool set pie:trialresult= "$pool" &&
+	zpool set pie:trialstate=armed "$pool" || die "cannot record the trial"
+	dd if=/dev/zero of="$work/armed" bs=512 count=1 2>/dev/null || die "cannot create the trial marker"
+	hash=$(hash_file "$fat/pie-trial/manifest.bin") && put_field "$work/armed" 0 PIEARM1 && put_field "$work/armed" 16 "$hash" || die "cannot complete the trial marker"
+	zpool sync "$pool" && sync || die "cannot flush staged boot files"
+	cp "$work/armed" "$fat/pie-trial/armed" && sync &&
+	cmp -s "$work/armed" "$fat/pie-trial/armed" || die "the armed marker did not read back"
+	armed=yes
+	echo "one protected cold boot of $candidate is armed; bootfs stays $recovery"
+	;;
+esac

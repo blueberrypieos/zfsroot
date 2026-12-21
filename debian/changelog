@@ -1,3 +1,34 @@
+zfsroot (10) blueberry-pie-os; urgency=medium
+
+  * pie-boot try ROOT [SECONDS] stages one protected cold boot of another
+    root on the RG353V. bootfs stays on the running root, which becomes the
+    recovery root. pie-boot cancel disarms the trial, and pie-boot status
+    shows it.
+  * The trial and recovery boot files go in their own directories on the
+    boot partition, with a manifest of their hashes and a one-shot marker.
+  * A trial needs an accepted recovery root and boot support for trials in
+    both roots. pie-boot accept-recovery records the running bootfs as the
+    accepted recovery root.
+  * During a trial, and while one is armed, the boot partition, bootfs and
+    the live packages stay as they are. Boot repair and the stage are
+    skipped. softreboot refuses to switch roots, and a soft reboot onto
+    another root leaves bootfs as it is.
+  * pie-boot cancel releases trial holds on recovery snapshots that no
+    trial records.
+  * pie-stage pre, pie-stage post and the dpkg guard do nothing when
+    DPKG_ROOT is an absolute path other than /. They refuse a relative path.
+  * Kexts in /Library/Extensions count as part of a root's kernel set.
+    Names with spaces work.
+  * A cold boot of the root named by pie:next clears pie:next. Before, it
+    stayed set after pie-boot set or pie-stage commit and a reboot.
+  * If the kernel denies the trial root or /etc/rc fails during a trial,
+    the system reboots into recovery at once. The pool keeps the result
+    in pie:trialresult. pie-boot status shows it even after recovery.
+  * pie-boot status unmounts the boot partition when the reader of its
+    output goes away.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 19 Dec 2026 12:00:00 +0000
+
 zfsroot (8) blueberry-pie-os; urgency=medium
 
   * pie-boot unmounts the root it mounted for set or rollback when it is
