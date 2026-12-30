@@ -1,3 +1,17 @@
+zfsroot (11) blueberry-pie-os; urgency=medium
+
+  * pie-grow-partition also extends the last partition of a disk whose only
+    table is a GPT, as UEFI machines have it. It leaves kernel partitions
+    for a Chromebook in PIE's GPT as they are.
+  * New pie-grow-pool, taken out of pie-root-setup. It also finds a device
+    that the pool names by its media UUID, and opens a device anew only
+    when there is room to grow.
+  * The first boot gives the pool a GUID of its own. The GUID of the device
+    in it stays the image's.
+  * blueberry-pie-os-update-boot comes from pieboot.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 25 Dec 2026 08:52:18 +0000
+
 zfsroot (10) blueberry-pie-os; urgency=medium
 
   * pie-boot try ROOT [SECONDS] stages one protected cold boot of another

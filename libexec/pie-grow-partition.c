@@ -13,8 +13,10 @@
  * there. A disk with an extended partition is not changed.
  *
  * Block 1 may hold PIE's GPT: a header whose 128 entries, in blocks 2 to
- * 33, list one partition, uboot, at blocks 16384 to 24575. The loader on
- * the RG353V's eMMC loads U-Boot from a card only through it. A disk whose
+ * 33, list the partition uboot, at blocks 16384 to 24575. The loader on
+ * the RG353V's eMMC loads U-Boot from a card only through it. The second and
+ * the third entry may be kernel partitions for a Chromebook, at blocks
+ * 24576 to 163839. All stay as they are. A disk whose
  * block 1 holds any other GPT is not changed. Before it changes anything
  * else, it writes the disk's last MiB: zeros, and on a disk with PIE's GPT
  * the GPT's backup in its last 33 blocks. The zeros also clear what the
@@ -30,6 +32,14 @@
  * then not taken for the grown pool's. A partition that would grow so
  * little that this place overlaps it now is not changed. -n only says
  * what it would do.
+ *
+ * On a disk with a GPT of its own, as UEFI boots from, it extends GPT
+ * partition INDEX instead, in the same way and without the 2 TiB limit. It
+ * first zeroes the disk's last MiB and writes the new GPT's backup to its
+ * last 33 blocks, then zeroes the place of the labels, then writes the GPT
+ * at blocks 1 to 33 in one piece. Interrupted there, the firmware restores
+ * it from the backup. The table's size is 128 entries of 128 bytes, its
+ * header has 92 bytes, and its CRCs must be right.
  *
  * It exits 0 when the partition reaches the end of the disk, less its last
  * MiB, or the 2 TiB limit, as the kernel sees it. With -n it exits 0 when
@@ -67,6 +77,9 @@ static const unsigned char uboot_type[16] = {
 };
 static const unsigned char uboot_guid[16] = {
 	0x55, 0x0b, 0x0d, 0x7d, 0x81, 0x3a, 0xa3, 0x51, 0x8d, 0x9a, 0xf5, 0x87, 0x9d, 0xce, 0xd4, 0xce,
+};
+static const unsigned char chromeos_kernel[16] = {
+	0x5d, 0x2a, 0x3a, 0xfe, 0x32, 0x4f, 0xa7, 0x41, 0xb7, 0x25, 0xac, 0xcc, 0x32, 0x85, 0xa3, 0x09,
 };
 static const unsigned char uboot_name[10] = { 'u', 0, 'b', 0, 'o', 0, 'o', 0, 't', 0 };
 
@@ -143,8 +156,12 @@ pie_header(const unsigned char *h, const unsigned char *e, uint64_t cur, uint64_
 	if (memcmp(e, uboot_type, 16) != 0 || memcmp(e + 16, uboot_guid, 16) != 0 || get64(e + 32) != 16384 ||
 	    get64(e + 40) != 24575 || get64(e + 48) != 0 || memcmp(e + 56, uboot_name, sizeof(uboot_name)) != 0)
 		return 0;
+	int used = 128;
+	for (const unsigned char *k = e + 128; used < 384 && memcmp(k, chromeos_kernel, 16) == 0; k += 128, used += 128)
+		if (get64(k + 32) < 24576 || get64(k + 40) < get64(k + 32) || get64(k + 40) > 163839)
+			return 0;
 	for (int i = 56 + (int)sizeof(uboot_name); i < ENTRIES; i++)
-		if (e[i] != 0)
+		if (e[i] != 0 && (i < 128 || i >= used))
 			return 0;
 	return 1;
 }
@@ -189,6 +206,92 @@ check_slice(const char *disk, int idx, uint64_t want)
 		    slice, (unsigned long long)count);
 }
 
+/* INDEX of the GPT that is the disk's only table: see above. */
+static int
+grow_gpt(const char *disk, int fd, int idx, uint64_t count, unsigned char *mbr, int dry)
+{
+	unsigned char gpt[GPT_BLOCKS * 512], *h = gpt, *entries = gpt + 512;
+	ssize_t r = pread(fd, gpt, sizeof(gpt), 512);
+	if (r < 0)
+		err(5, "%s: cannot read the GPT", disk);
+	if (r != (ssize_t)sizeof(gpt))
+		errx(5, "%s: a short read of the GPT", disk);
+	if (!gpt_header(h) || get32(h + 8) != 0x10000 || get32(h + 12) != 92 || get64(h + 24) != 1 || get64(h + 72) != 2 ||
+	    get64(h + 40) < 34 || get32(h + 80) != 128 || get32(h + 84) != 128 || crc32(entries, ENTRIES) != get32(h + 88))
+		errx(1, "%s: not a GPT that is changed", disk);
+	unsigned char *e = entries + 128 * (idx - 1);
+	static const unsigned char none[16];
+	uint64_t start = get64(e + 32), last = get64(e + 40);
+	if (memcmp(e, none, 16) == 0)
+		errx(1, "%s: partition %d is empty", disk, idx);
+	if (start < get64(h + 40) || last < start || last >= count)
+		errx(1, "%s: partition %d does not fit the disk", disk, idx);
+	for (int i = 0; i < 128; i++) {
+		const unsigned char *o = entries + 128 * i;
+		if (i != idx - 1 && memcmp(o, none, 16) != 0 && get64(o + 40) >= start)
+			errx(1, "%s: partition %d does not end before partition %d", disk, i + 1, idx);
+	}
+	uint64_t size = last - start + 1;
+	if (count <= TAIL || last + 1 >= count - TAIL) {
+		printf("pie-grow-partition: %s partition %d already reaches the end\n", disk, idx);
+		if (!dry)
+			check_slice(disk, idx, size);
+		return 0;
+	}
+	uint64_t nsize = count - TAIL - start;
+	uint64_t lend = start + (nsize - nsize % 512), lstart = lend - 1024;
+	if (nsize < 2048 || lstart < start + size) {
+		printf("pie-grow-partition: %s partition %d would grow too little to clear its labels' place; not changed\n",
+		    disk, idx);
+		return 1;
+	}
+	printf("pie-grow-partition: %s partition %d: %llu to %llu blocks%s\n", disk, idx,
+	    (unsigned long long)size, (unsigned long long)nsize, dry ? ", if run without -n" : "");
+	if (dry)
+		return 0;
+	put64(e + 40, start + nsize - 1);
+	put64(h + 32, count - 1);
+	put64(h + 48, count - 34);
+	put32(h + 88, crc32(entries, ENTRIES));
+	seal(h);
+
+	unsigned char *t = calloc(TAIL, 512);
+	if (t == NULL)
+		err(5, "%s", disk);
+	unsigned char *b = t + (TAIL - 1) * 512;
+	memcpy(t + (TAIL - GPT_BLOCKS) * 512, entries, ENTRIES);
+	memcpy(b, h, 512);
+	put64(b + 24, count - 1);
+	put64(b + 32, 1);
+	put64(b + 72, count - GPT_BLOCKS);
+	seal(b);
+	if (put(fd, t, TAIL * 512, count - TAIL) != 0)
+		errx(5, "%s: cannot write blocks %llu to %llu; the GPT is not changed", disk,
+		    (unsigned long long)(count - TAIL), (unsigned long long)(count - 1));
+	memset(t, 0, 1024 * 512);
+	if (put(fd, t, 1024 * 512, lstart) != 0)
+		errx(5, "%s: cannot zero blocks %llu to %llu; the GPT is not changed", disk,
+		    (unsigned long long)lstart, (unsigned long long)lend - 1);
+	free(t);
+	unsigned char old[GPT_BLOCKS * 512];
+	if (pread(fd, old, sizeof(old), 512) != (ssize_t)sizeof(old))
+		err(5, "%s: cannot read the GPT again; it is not changed", disk);
+	if (put(fd, gpt, sizeof(gpt), 1) != 0) {
+		warnx("%s: cannot write the GPT", disk);
+		if (put(fd, old, sizeof(old), 1) == 0)
+			errx(5, "%s: the original GPT is back", disk);
+		errx(3, "%s: the GPT may be damaged; its backup is in the last 33 blocks", disk);
+	}
+	/* The protective partition covers the disk, or what its 32 bits can. */
+	put32(mbr + 446 + 12, count - 1 > UINT32_MAX ? UINT32_MAX : (uint32_t)(count - 1));
+	if (put(fd, mbr, 512, 0) != 0)
+		warnx("%s: cannot write the protective MBR", disk);
+	if (close(fd) != 0)
+		err(4, "%s: close", disk);
+	check_slice(disk, idx, nsize);
+	return 0;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -220,10 +323,14 @@ main(int argc, char *argv[])
 		err(5, "%s: cannot read the MBR", argv[1]);
 	if (mbr[510] != 0x55 || mbr[511] != 0xaa)
 		errx(1, "%s: no MBR", argv[1]);
+	/* A protective MBR: one partition, from block 1, of type 0xee. */
+	static const unsigned char unused[48];
+	if (mbr[446 + 4] == 0xee && get32(mbr + 446 + 8) == 1 && memcmp(mbr + 446 + 16, unused, sizeof(unused)) == 0)
+		return grow_gpt(argv[1], fd, idx, count, mbr, dry);
 	for (int i = 0; i < 4; i++) {
 		unsigned char t = mbr[446 + 16 * i + 4];
 		if (t == 0xee)
-			errx(1, "%s: a GPT disk; only an MBR is changed", argv[1]);
+			errx(1, "%s: an MBR with a GPT and other partitions is not changed", argv[1]);
 		if (t == 0x05 || t == 0x0f || t == 0x85)
 			errx(1, "%s: partition %d is an extended partition", argv[1], i + 1);
 	}

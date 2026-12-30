@@ -7,9 +7,10 @@
 #
 # init runs it before /etc/rc, and again once /etc/rc exits with STATUS
 # (init gives a nonzero STATUS if this setup failed). Before /etc/rc it
-# finishes the pool on its first boot, mounts the data set named by the
-# pool's pie:data property (POOL/data/default if unset), makes the data
-# set's directories with pie-data-setup and, on a sealed root, mounts the
+# finishes the pool on its first boot, and gives it a GUID of its own in
+# place of the image's. It mounts the data set named by the pool's pie:data
+# property (POOL/data/default if unset), makes the data set's directories
+# with pie-data-setup and, on a sealed root, mounts the
 # stage on /System/Volumes/Update, with /private/var/lib/dpkg in the
 # stage linked to the stage's package database. It also writes the dpkg
 # and apt settings that only a ZFS root uses, /etc/dpkg/dpkg.cfg.d/pie-zfs
@@ -63,19 +64,8 @@ first_boot() {
 	else
 		ok=
 	fi
-	vdevs=$(zpool list -H -P -v -o name "$pool") || { vdevs=; ok=; }
-	for vdev in $(printf '%s\n' "$vdevs" | awk 'NR == 1 { next } $1 == "cache" || $1 == "spare" { s = 1; next } $1 == "dedup" || $1 == "special" || $1 == "logs" { s = 0; next } !s && $1 ~ "^/dev/" { print $1 }'); do
-		case $vdev in
-		/dev/disk*s[1-4])
-			/usr/libexec/pie-grow-partition "/dev/r$(basename "${vdev%s[1-4]}")" "${vdev##*s}"
-			case $? in
-			0|1) ;;
-			*) ok=; continue ;;
-			esac
-			;;
-		esac
-		zpool online -e "$pool" "$vdev" || ok=
-	done
+	zpool reguid "$pool" || ok=
+	/usr/libexec/pie-grow-pool "$pool" || ok=
 	if [ -n "$ok" ]; then
 		zpool set pie:setup=done "$pool"
 	else

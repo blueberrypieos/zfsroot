@@ -20,7 +20,7 @@ install: check $(OBJ)/pie-userreboot $(OBJ)/pie-mount $(OBJ)/pie-dpkg-lock $(OBJ
 	install -m 755 sbin/softreboot sbin/pie-seal sbin/pie-boot sbin/pie-data $(ROOT)/usr/sbin/
 	ln -s pie-seal $(ROOT)/usr/sbin/pie-unseal
 	ln -s ../libexec/pie-stage $(ROOT)/usr/sbin/pie-stage
-	install -m 755 libexec/pie-trial libexec/pie-trial-package-guard libexec/pie-root-setup libexec/pie-data-setup libexec/pie-data-directory-legacy libexec/pie-stage \
+	install -m 755 libexec/pie-trial libexec/pie-trial-package-guard libexec/pie-grow-pool libexec/pie-root-setup libexec/pie-data-setup libexec/pie-data-directory-legacy libexec/pie-stage \
 		$(OBJ)/pie-userreboot $(OBJ)/pie-mount $(OBJ)/pie-dpkg-lock $(OBJ)/pie-grow-partition $(OBJ)/pie-data-directories \
 		$(ROOT)/usr/libexec/
 	install -m 644 libexec/pie-zfsroot.sh $(ROOT)/usr/libexec/

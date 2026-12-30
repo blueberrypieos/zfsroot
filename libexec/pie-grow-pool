@@ -1,0 +1,68 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+# usage: pie-grow-pool POOL
+#   Extends the partitions of POOL's devices to the end of their disks, where
+#   pie-grow-partition can, and the pool into them. A device is opened anew
+#   only if there is room for it. Caches, spares and devices that are not
+#   ONLINE are left alone. A device that the pool names by its media UUID, as
+#   on a GPT disk, is looked up in the I/O registry. Exits 1 if a step failed
+#   that may work the next time.
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+[ $# = 1 ] || { echo "usage: pie-grow-pool POOL" >&2; exit 2; }
+pool=$1 ok=1
+
+# As pie-boot-partition's.
+media_slice() {
+	uuid=${1##*/media-}
+	ioreg -r -c IOMedia -k UUID -l 2>/dev/null | awk -v want="$uuid" '
+	function check() {
+		if (name != "" && toupper(uuid) == toupper(want)) { found = name; n++ }
+		name = ""; uuid = ""
+	}
+	/\+-o / { check() }
+	/"BSD Name" = "/ { split($0, f, "\""); name = f[4] }
+	/"UUID" = "/ { split($0, f, "\""); uuid = f[4] }
+	END { check(); if (n != 1) exit 1; print "/dev/" found }'
+}
+
+vdevs=$(zpool list -H -P -p -v -o name,expandsize,health "$pool") || exit 1
+vdevs=$(printf '%s\n' "$vdevs" | awk '
+	NR == 1 { next }
+	$1 == "cache" || $1 == "spare" { skip = 1; next }
+	$1 == "dedup" || $1 == "special" || $1 == "logs" { skip = 0; next }
+	!skip && $3 == "ONLINE" && ($1 ~ "^/dev/" || $1 ~ "^/.*/media-") { print $1 "," $2 }')
+for v in $vdevs; do
+	vdev=${v%,*}
+	case ${v##*,} in -|0) room= ;; *) room=1 ;; esac
+	slice=$vdev
+	case $vdev in
+	*/media-*)
+		if ! slice=$(media_slice "$vdev"); then
+			echo "pie-grow-pool: no single slice has the media UUID of $vdev" >&2
+			ok=
+			continue
+		fi
+		;;
+	esac
+	case $slice in
+	/dev/disk*s[1-4])
+		out=$(/usr/libexec/pie-grow-partition "/dev/r$(basename "${slice%s[1-4]}")" "${slice##*s}")
+		case $? in
+		0)
+			case $out in
+			*"already reaches the end"*) ;;
+			*) printf '%s\n' "$out"; room=1 ;;
+			esac
+			;;
+		1) ;;
+		*) printf '%s\n' "$out"; ok=; continue ;;
+		esac
+		;;
+	esac
+	[ -z "$room" ] || zpool online -e "$pool" "$vdev" || ok=
+done
+[ -n "$ok" ]
