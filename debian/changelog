@@ -1,3 +1,10 @@
+zfsroot (12) blueberry-pie-os; urgency=medium
+
+  * Grow the root on cards with PIEBOOT first in the GPT.
+  * Leave the card alone if another partition follows the root.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 02 Jan 2027 07:00:41 +0000
+
 zfsroot (11) blueberry-pie-os; urgency=medium
 
   * pie-grow-partition also extends the last partition of a disk whose only

@@ -12,19 +12,19 @@
  * partition ends within the first 2 TiB, so on a larger disk it ends
  * there. A disk with an extended partition is not changed.
  *
- * Block 1 may hold PIE's GPT: a header whose 128 entries, in blocks 2 to
- * 33, list the partition uboot, at blocks 16384 to 24575. The loader on
- * the RG353V's eMMC loads U-Boot from a card only through it. The second and
- * the third entry may be kernel partitions for a Chromebook, at blocks
- * 24576 to 163839. All stay as they are. A disk whose
- * block 1 holds any other GPT is not changed. Before it changes anything
- * else, it writes the disk's last MiB: zeros, and on a disk with PIE's GPT
- * the GPT's backup in its last 33 blocks. The zeros also clear what the
+ * Block 1 may hold PIE's GPT. Its entries in blocks 2 to 33 must not
+ * overlap and must end before the partition to grow. All stay as they
+ * are. A disk whose block 1 holds any other GPT is not changed.
+ * It first zeroes the last MiB and places the backup of PIE's GPT in
+ * the last 33 blocks if present. The zeros also clear what the
  * disk's earlier contents left at its end. Then it points the GPT's header
  * at that backup. An interrupted run can leave blocks 1 to 33 damaged. If
  * the last 33 blocks hold that backup, it then first rebuilds the header
- * and its entries from it. It does not when block 1 holds a valid GPT
- * header with another disk GUID.
+ * and its entries from it. A table in blocks 1 to 33 with good checksums
+ * that is not PIE's, or has unsuitable partitions, stops the operation.
+ * Without a header in block 1, a table at the disk's end that is not PIE's
+ * is old and goes. So does an unsuitable one of PIE's if blocks 1 to 33
+ * hold only zeros.
  *
  * Before it changes the MBR, it zeroes the place of the ZFS labels L2 and
  * L3 in the grown partition: its last 512 KiB, with its size rounded down
@@ -72,16 +72,6 @@
 static const unsigned char disk_guid[16] = {
 	0xa7, 0x35, 0xca, 0x9a, 0x48, 0x0f, 0xbf, 0x51, 0x85, 0xe1, 0xce, 0x97, 0xd9, 0x28, 0x32, 0x84,
 };
-static const unsigned char uboot_type[16] = {
-	0x00, 0x00, 0x0b, 0xa6, 0x00, 0x00, 0x7e, 0x4c, 0x80, 0x00, 0x01, 0x5e, 0x00, 0x00, 0x4d, 0xb7,
-};
-static const unsigned char uboot_guid[16] = {
-	0x55, 0x0b, 0x0d, 0x7d, 0x81, 0x3a, 0xa3, 0x51, 0x8d, 0x9a, 0xf5, 0x87, 0x9d, 0xce, 0xd4, 0xce,
-};
-static const unsigned char chromeos_kernel[16] = {
-	0x5d, 0x2a, 0x3a, 0xfe, 0x32, 0x4f, 0xa7, 0x41, 0xb7, 0x25, 0xac, 0xcc, 0x32, 0x85, 0xa3, 0x09,
-};
-static const unsigned char uboot_name[10] = { 'u', 0, 'b', 0, 'o', 0, 'o', 0, 't', 0 };
 
 static uint32_t
 get32(const unsigned char *p)
@@ -143,40 +133,33 @@ gpt_header(const unsigned char *h)
 }
 
 static int
-pie_header(const unsigned char *h, const unsigned char *e, uint64_t cur, uint64_t alt, uint64_t ent, uint64_t last)
+pie_table(const unsigned char *h, const unsigned char *e, uint64_t count, uint64_t root, int backup)
 {
-	if (!gpt_header(h) || get32(h + 8) != 0x10000 || get32(h + 12) != 92 || get32(h + 20) != 0 ||
-	    get64(h + 24) != cur || get64(h + 32) != alt || get64(h + 40) != 34 || get64(h + 48) != last ||
-	    memcmp(h + 56, disk_guid, 16) != 0 || get64(h + 72) != ent || get32(h + 80) != 128 ||
-	    get32(h + 84) != 128 || crc32(e, ENTRIES) != get32(h + 88))
+	if (!gpt_header(h))
 		return 0;
+	uint64_t last = backup ? count - 1 : get64(h + 32);
+	if (last < 32768 || last >= count || get32(h + 8) != 0x10000 || get32(h + 12) != 92 ||
+	    get32(h + 20) != 0 || get64(h + 24) != (backup ? last : 1) || get64(h + 32) != (backup ? 1 : last) ||
+	    get64(h + 40) != 34 || get64(h + 48) != last - 33 || memcmp(h + 56, disk_guid, 16) != 0 ||
+	    get64(h + 72) != (backup ? count - GPT_BLOCKS : 2) || get32(h + 80) != 128 || get32(h + 84) != 128)
+		return -1;
 	for (int i = 92; i < 512; i++)
 		if (h[i] != 0)
-			return 0;
-	if (memcmp(e, uboot_type, 16) != 0 || memcmp(e + 16, uboot_guid, 16) != 0 || get64(e + 32) != 16384 ||
-	    get64(e + 40) != 24575 || get64(e + 48) != 0 || memcmp(e + 56, uboot_name, sizeof(uboot_name)) != 0)
+			return -1;
+	if (crc32(e, ENTRIES) != get32(h + 88))
 		return 0;
-	int used = 128;
-	for (const unsigned char *k = e + 128; used < 384 && memcmp(k, chromeos_kernel, 16) == 0; k += 128, used += 128)
-		if (get64(k + 32) < 24576 || get64(k + 40) < get64(k + 32) || get64(k + 40) > 163839)
-			return 0;
-	for (int i = 56 + (int)sizeof(uboot_name); i < ENTRIES; i++)
-		if (e[i] != 0 && (i < 128 || i >= used))
-			return 0;
+	static const unsigned char none[16];
+	for (const unsigned char *p = e; p < e + ENTRIES; p += 128) {
+		if (memcmp(p, none, 16) == 0)
+			continue;
+		uint64_t first = get64(p + 32), end = get64(p + 40);
+		if (first < 34 || end < first || end > last - 33 || end >= root)
+			return -1;
+		for (const unsigned char *q = e; q < p; q += 128)
+			if (memcmp(q, none, 16) != 0 && get64(q + 32) <= end && get64(q + 40) >= first)
+				return -1;
+	}
 	return 1;
-}
-
-static int
-pie_gpt(const unsigned char *gpt, uint64_t count)
-{
-	uint64_t alt = get64(gpt + 32);
-	return alt >= 32768 && alt < count && pie_header(gpt, gpt + 512, 1, alt, 2, alt - 33);
-}
-
-static int
-pie_backup(const unsigned char *back, uint64_t count)
-{
-	return pie_header(back + (GPT_BLOCKS - 1) * 512, back, count - 1, 1, count - GPT_BLOCKS, count - 34);
 }
 
 static int
@@ -364,14 +347,18 @@ main(int argc, char *argv[])
 	if (r < 0)
 		err(5, "%s: cannot read blocks 1 to 33", argv[1]);
 	int pie = memcmp(gpt, "EFI PART", 8) == 0;
-	if (!pie_gpt(gpt, count) && !(gpt_header(gpt) && memcmp(gpt + 56, disk_guid, 16) != 0)) {
+	int table = pie_table(gpt, gpt + 512, count, start, 0);
+	if (table < 0)
+		errx(1, "%s: block 1 holds a GPT other than PIE's, or a partition that is not before the root", argv[1]);
+	if (table == 0) {
 		unsigned char back[GPT_BLOCKS * 512];
 		r = pread(fd, back, sizeof(back), (off_t)((count - GPT_BLOCKS) * 512));
 		if (r >= 0 && r != (ssize_t)sizeof(back))
 			errx(5, "%s: a short read of the last 33 blocks", argv[1]);
 		if (r < 0)
 			err(5, "%s: cannot read the last 33 blocks", argv[1]);
-		if (pie_backup(back, count)) {
+		table = pie_table(back + ENTRIES, back, count, start, 1);
+		if (table > 0) {
 			unsigned char *h = gpt;
 			memcpy(gpt + 512, back, ENTRIES);
 			memcpy(h, back + (GPT_BLOCKS - 1) * 512, 512);
@@ -384,10 +371,11 @@ main(int argc, char *argv[])
 			if (!dry && (put(fd, gpt + 512, ENTRIES, 2) != 0 || put(fd, h, 512, 1) != 0))
 				errx(5, "%s: cannot rebuild the GPT's header from its backup; the MBR is not changed", argv[1]);
 			pie = 1;
+		} else if (pie || (table < 0 && memcmp(back + ENTRIES + 56, disk_guid, 16) == 0 &&
+		    (gpt[0] != 0 || memcmp(gpt, gpt + 1, sizeof(gpt) - 1) != 0))) {
+			errx(1, "%s: damaged GPT without a usable backup", argv[1]);
 		}
 	}
-	if (pie && !pie_gpt(gpt, count))
-		errx(1, "%s: block 1 holds a GPT other than PIE's", argv[1]);
 	uint32_t nsize = (uint32_t)(end - start);
 	uint64_t lend = start + (nsize - nsize % 512);
 	uint64_t lstart = lend - 1024;

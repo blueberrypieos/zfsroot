@@ -40,5 +40,6 @@ check:
 	sh tests/id-dispatch.sh $(OBJ)/dispatch-directories $(OBJ)/compat-recorder
 	sh tests/hfs-root.sh .
 	sh tests/dpkg-link.sh .
+	python3 tests/grow-partition.py
 
 .PHONY: install check
